@@ -1,0 +1,23 @@
+{
+  "implementation": "gudhi_cech",
+  "status": "ok",
+  "complex": "cech",
+  "filtration_values": "squared radius",
+  "precision": "safe",
+  "input": "C:/Users/bg791928/Dropbox/Albany/Papers/velocech_exp/alphadual_benchmark/gudhi_cech/startup_test.csv",
+  "N": 3,
+  "m": 2,
+  "max_dim": 2,
+  "r": 1,
+  "a1": 1,
+  "alpha_time_s": 0.000218000,
+  "read_time_s": 0.000173800,
+  "compute_time_s": 0.000044200,
+  "write_time_s": 0.000219200,
+  "peak_memory_mb": 0.9,
+  "n_simplices": [3, 3, 1],
+  "n_vertices": 3,
+  "n_edges": 3,
+  "n_triangles": 1,
+  "max_value": 0.50000000000000011
+}

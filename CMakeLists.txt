@@ -23,6 +23,9 @@ target_include_directories(alphadual PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/third_party/nanoflann)
 find_package(Threads REQUIRED)
 target_link_libraries(alphadual PRIVATE Threads::Threads)
+if(WIN32)
+  target_link_libraries(alphadual PRIVATE psapi)   # GetProcessMemoryInfo (peak memory)
+endif()
 target_compile_definitions(alphadual PRIVATE NOMINMAX)
 
 if(MSVC)

@@ -13,6 +13,8 @@ ARCH     := $(if $(PORTABLE),,-march=native)
 DAQP_DIR := third_party/daqp
 DAQP_FLAGS := -O3 $(ARCH) -fassociative-math -fno-signed-zeros -fno-trapping-math \
               -I$(DAQP_DIR)/include
+# Windows (MinGW): GetProcessMemoryInfo needs psapi
+LDLIBS   += $(if $(filter Windows_NT,$(OS)),-lpsapi,)
 CXXFLAGS := -O3 $(ARCH) -std=c++17 -Wall -Wextra -Wno-unused-parameter \
             -I$(DAQP_DIR)/include -Ithird_party/nanoflann
 
@@ -22,7 +24,7 @@ DAQP_OBJ := $(patsubst $(DAQP_DIR)/src/%.c,build/daqp_%.o,$(DAQP_SRC))
 all: alphadual$(EXE)
 
 alphadual$(EXE): build/alphadual.o $(DAQP_OBJ)
-	$(CXX) -o $@ $^ -lm
+	$(CXX) -o $@ $^ -lm $(LDLIBS)
 
 build/alphadual.o: alphadual.cpp | build
 	$(CXX) $(CXXFLAGS) -DALPHADUAL_BUILD_FLAGS='"$(strip $(CXXFLAGS))"' -c $< -o $@
@@ -35,7 +37,7 @@ build:
 
 # Development build with phase timers printed to stderr (not for benchmarks)
 alphadual_profile$(EXE): alphadual.cpp $(DAQP_OBJ)
-	$(CXX) $(CXXFLAGS) -DALPHADUAL_PROFILE -o $@ alphadual.cpp $(DAQP_OBJ) -lm
+	$(CXX) $(CXXFLAGS) -DALPHADUAL_PROFILE -o $@ alphadual.cpp $(DAQP_OBJ) -lm $(LDLIBS)
 
 clean:
 	rm -rf build alphadual alphadual_profile alphadual.exe alphadual_profile.exe

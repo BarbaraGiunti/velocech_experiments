@@ -13,7 +13,14 @@ Reads in that folder:
     reported.tsv   values reported by each code itself (run id, key=value),
                    e.g. time_s, read_time_s, n_dim0, ...
     inputs.json    number of points and ambient dimension of each input
-and ../settings.json (the experiment's settings). Writes summary.xlsx:
+and ../settings.json (the experiment's settings). Writes
+summary_<subfolder>_<start date>_<start time>.xlsx (e.g.
+summary_sphere_noise005_2026-11-22_18h11.xlsx): the subfolder and the START of
+the experiment are in the name, so that the summaries of different subfolders
+and experiments can be open in Excel at the same time (Excel cannot open two
+files with the same name); every update of one experiment rewrites the same
+file. "python experiments_to_excel.py FOLDER --name-only" prints that name.
+Sheets:
     Settings          settings of the experiment and meaning of the columns
     Runs              one row per (algorithm, input)
     Summary           one row per algorithm (live formulas over Runs)
@@ -102,6 +109,22 @@ def num(v):
         return v
 
 
+def summary_path(folder):
+    """summary_<subfolder>_<start of the experiment>.xlsx in FOLDER (start from
+    ../settings.json; the folder's creation time if there is none)."""
+    import datetime as dt
+    import re
+    folder = os.path.abspath(folder)
+    sub = re.sub(r'[<>:"/\\|?*\s]+', "_", os.path.basename(folder)).strip("_") or "results"
+    started = None
+    p = os.path.join(os.path.dirname(folder), "settings.json")
+    try:
+        started = dt.datetime.fromisoformat(json.load(open(p))["started"])
+    except Exception:  # noqa: BLE001  (no settings: e.g. an older results folder)
+        started = dt.datetime.fromtimestamp(os.path.getctime(folder))
+    return os.path.join(folder, f"summary_{sub}_{started:%Y-%m-%d_%Hh%M}.xlsx")
+
+
 def build(folder):
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
@@ -139,7 +162,8 @@ def build(folder):
             if k in ("status", "message"):
                 continue
             row[k] = num(v)
-            extra_keys.add(k)
+            if k != "peak_memory_mb":      # reported by the code itself: replaces the measured value
+                extra_keys.add(k)
         rows.append(row)
     algos = list(dict.fromkeys(r["algorithm"] for r in rows))
     names = list(dict.fromkeys(r["input"] for r in rows))
@@ -178,13 +202,17 @@ def build(folder):
                         "end, including process start, reading and writing"),
         ("peak_memory_mb", "measured from outside: " + next(
             (r.get("memory_method") for r in runs if r.get("memory_method")), "")
-         + ". On Linux/macOS the command starts as a copy of the measuring Python "
+         + ". For half_diameter (and any code reporting it): the peak memory of alphadual "
+           "itself, as reported by alphadual >= 1.2 (the run's measured memory would be that "
+           "of the Python process computing the diameter). On Linux/macOS the command starts as a copy of the measuring Python "
            "process, so values below ~15 MB mean 'small' rather than an exact figure; "
            "on Windows only the command itself is counted"),
         ("time_s", "the code's OWN measurement of its computation, reading excluded: "
                    "alphadual = compute_time_s; half_diameter = diameter + alpha; "
-                   "gudhi = compute_time_s; velocech = distance_time_s + h1_time_s "
+                   "gudhi / gudhi_cech = compute_time_s; velocech = distance_time_s + h1_time_s "
                    "(its 'Time for distances' + 'Time after computing distances')"),
+        ("gudhi_cech", "GUDHI's Cech complex up to the maximum dimension at r_max = cech_r "
+                       "(it contains the alpha complex: more simplices, same persistence)"),
         ("velocech", "computes the full Cech H1 barcode (r_max and the maximum dimension do "
                      "not apply); n_h1_bars = number of H1 bars; bars on a diameter scale"),
         ("status", "ok / timeout (stopped at the time limit) / error / skipped (a smaller "
@@ -285,8 +313,8 @@ def build(folder):
         wt.cell(row=len(names) + 3, column=1, value=note).font = FN
 
     # ---- atomic save (tolerates the file being open in Excel)
-    path = os.path.join(folder, "summary.xlsx")
-    tmp = os.path.join(folder, ".summary.xlsx.tmp")
+    path = summary_path(folder)
+    tmp = path[:-5] + ".tmp"
     wb.save(tmp)
     import time
     for _ in range(10):
@@ -295,13 +323,16 @@ def build(folder):
             return path
         except PermissionError:
             time.sleep(0.5)
-    alt = os.path.join(folder, "summary_latest.xlsx")
+    alt = path[:-5] + "_latest.xlsx"
     os.replace(tmp, alt)
-    print(f"  note: summary.xlsx is open in another program; saved {alt} instead")
+    print(f"  note: {os.path.basename(path)} is open in another program; saved {alt} instead")
     return alt
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[2] == "--name-only":
+        print(summary_path(sys.argv[1]))
+        sys.exit(0)
     if len(sys.argv) != 2:
         sys.exit("usage: python experiments_to_excel.py RESULTS/<subfolder>")
     try:

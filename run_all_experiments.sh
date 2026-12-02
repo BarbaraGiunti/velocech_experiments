@@ -12,7 +12,9 @@
 # time limit, and an Excel summary is written for the subfolder:
 #
 #   RESULTS/settings.json                 settings of the whole experiment
-#   RESULTS/<subfolder>/summary.xlsx      Runs, Summary, Time by input, Memory by input
+#   RESULTS/<subfolder>/summary_<subfolder>_<start date>_<time>.xlsx
+#                                         Runs, Summary, Time by input, Memory by input
+#                                         (named so that several can be open in Excel)
 #   RESULTS/<subfolder>/runs.jsonl        one record per run (status, wall time, peak memory)
 #   RESULTS/<subfolder>/reported.tsv      values reported by the codes themselves
 #   RESULTS/<subfolder>/outputs/<algorithm>/<input>.*   outputs, stdout, stderr
@@ -31,10 +33,13 @@
 #   --solver S          alphadual / half_diameter solver: daqp or native (default daqp)
 #   --precision P       gudhi: fast, safe or exact (default safe)
 #   --algorithms LIST   comma-separated, default: all of ALL_ALGORITHMS below
-#                       (alphadual, half_diameter, gudhi, velocech)
+#                       (alphadual, half_diameter, gudhi, gudhi_cech, velocech)
 #   --velocech-threads N  OpenMP threads for velocech (default: all cores)
+#   --cech-r R          r_max for gudhi_cech (default: --r; asked if --r is inf)
 #   --out DIR           results folder (default experiments_<date>_<time>)
 #   --resume            continue in --out DIR (settings are read from it)
+#   --check-only        only check the settings, build/test the programs and the
+#                       input folder, then stop (used by run_batches.sh)
 #   --skip-larger MODE  failure (default): when an algorithm hits the time limit
 #                       or fails on an input, it skips the LARGER inputs of the
 #                       same group (same shape, shape parameters such as noise,
@@ -146,9 +151,22 @@ export PYTHONUNBUFFERED=1
 # Settings available in the functions: $R $MAXDIM $SOLVER $PRECISION $PY $HERE
 # $BIN_DIR (the inputs converted to alphadual's .bin format).
 # ===========================================================================
-ALL_ALGORITHMS=(alphadual half_diameter gudhi velocech)
+ALL_ALGORITHMS=(alphadual half_diameter gudhi gudhi_cech velocech)
 
 ALPHADUAL_EXE="$(exe "$HERE/alphadual")"
+# locate_dir FILE NAME...: the folder holding FILE, expected at $HERE/NAME, but
+# also found one level deeper (NAME/NAME, as Windows' "Extract All" creates) or
+# under a renamed copy (NAME-main, as a GitHub download is called).
+locate_dir() {
+    local file="$1" name d; shift
+    for name in "$@"; do
+        for d in "$HERE/$name" "$HERE/$name/$name" "$HERE/$name"/*/ "$HERE/$name"-*/ "$HERE/$name"-*/*/; do
+            d="${d%/}"
+            [[ -f "$d/$file" ]] && { echo "$d"; return 0; }
+        done
+    done
+    return 1
+}
 GUDHI_EXE_GIVEN="${GUDHI_EXE:-}"             # set by the user: used as is, never rebuilt
 GUDHI_DIR="$HERE/gudhi_alpha"
 GUDHI_EXE="${GUDHI_EXE:-$(exe "$GUDHI_DIR/gudhi_alpha")}"
@@ -171,7 +189,71 @@ json_report() {      # time_s from KEY, plus read/compute/total times and counts
 
 # --- alphadual: the C++ program, at r_max = $R (reads the .bin input) ------
 check_alphadual() {
-    [[ -f "$ALPHADUAL_EXE" ]] || die "alphadual is not built ($ALPHADUAL_EXE): run ./run_benchmark.sh once, or make / cmake (README.md)"
+    [[ -n "${ALPHADUAL_CHECKED:-}" ]] && return 0       # (half_diameter checks it too)
+    # An alphadual older than 1.2 does not report its own peak memory (needed for
+    # half_diameter): it is set aside (alphadual_old) and rebuilt from the source.
+    if [[ -f "$ALPHADUAL_EXE" ]] && ! "$ALPHADUAL_EXE" --version 2>/dev/null | grep -qE "alphadual (1\.([2-9]|[1-9][0-9])|[2-9])"; then
+        echo "== alphadual is an older version (no peak memory report): rebuilding it"
+        local old="$ALPHADUAL_EXE"
+        mv -f "$old" "${old%.exe}_old${old##*alphadual}" 2>/dev/null || rm -f "$old"
+        ALPHADUAL_EXE="$(exe "$HERE/alphadual")"
+    fi
+    # An existing alphadual is used as is. If there is none, it is built here
+    # with g++ (as velocech and gudhi; found on the PATH, in the usual MinGW
+    # folders or MINGW_BIN) with the Makefile's flags, statically on Windows.
+    if [[ ! -f "$ALPHADUAL_EXE" ]]; then
+        [[ -f "$HERE/alphadual.cpp" ]] || die "alphadual.cpp not found in $HERE"
+        [[ -n "$GXX" ]] || GXX="$(find_gxx)"
+        local log="$HERE/alphadual_build.log"
+        if [[ -n "$GXX" ]]; then
+            local gpath bdir="$HERE/build-gxx" static="" f o objs=()
+            gpath="$(dirname "$GXX"):$PATH"
+            is_windows && static="-static"
+            mkdir -p "$bdir"
+            echo "== Compiling alphadual with $GXX (log: $log)"
+            : > "$log"
+            for f in "$HERE"/third_party/daqp/src/*.c; do       # DAQP (C), as in the Makefile
+                o="$bdir/$(basename "${f%.c}").o"
+                PATH="$gpath" "$GXX" -x c -O3 -march=native -fassociative-math -fno-signed-zeros \
+                    -fno-trapping-math -I"$HERE/third_party/daqp/include" -c "$f" -o "$o" >> "$log" 2>&1 ||
+                    die "compiling alphadual (DAQP) with $GXX failed. First messages:
+$(tr -d '\r' < "$log" | grep -iE "error|cannot|not found" | head -6 | cut -c1-220)
+(all messages: $log)"
+                objs+=("$o")
+            done
+            PATH="$gpath" "$GXX" -O3 -march=native -std=c++17 -DNOMINMAX \
+                "-DALPHADUAL_BUILD_FLAGS=\"g++_-O3_-march=native${static:+_static}\"" \
+                -I"$HERE/third_party/daqp/include" -I"$HERE/third_party/nanoflann" \
+                "$HERE/alphadual.cpp" "${objs[@]}" -o "$HERE/alphadual" $static -lm \
+                $(is_windows && echo -lpsapi) >> "$log" 2>&1 ||
+                die "compiling alphadual with $GXX failed. First messages:
+$(tr -d '\r' < "$log" | grep -iE "error|cannot|not found|undefined" | awk '!seen[$0]++' | head -8 | cut -c1-220)
+(all messages: $log)"
+        elif command -v make >/dev/null 2>&1; then
+            echo "== Building alphadual with make (log: $log)"
+            make -C "$HERE" > "$log" 2>&1 || die "building alphadual with make failed; messages in $log"
+        elif command -v cmake >/dev/null 2>&1; then
+            echo "== Building alphadual with CMake (log: $log)"
+            { cmake -S "$HERE" -B "$HERE/build-cmake" -DCMAKE_BUILD_TYPE=Release &&
+              cmake --build "$HERE/build-cmake" --config Release; } > "$log" 2>&1 ||
+                die "building alphadual with CMake failed; messages in $log"
+        else
+            die "alphadual is not built and there is no g++, make or cmake to build it"
+        fi
+        ALPHADUAL_EXE="$(exe "$HERE/alphadual")"
+    fi
+    # start-up test
+    local out
+    out="$("$ALPHADUAL_EXE" --version 2>&1)" || {
+        local missing=""
+        command -v ldd >/dev/null 2>&1 &&
+            missing="$(ldd "$ALPHADUAL_EXE" 2>/dev/null | grep -i 'not found' | sed 's/^[[:space:]]*/      /')"
+        die "the alphadual program does not start: $(printf '%s' "$out" | tr '\n' ' ' | cut -c1-300)
+${missing:+DLLs that Windows cannot find:
+$missing
+}Program: $ALPHADUAL_EXE"; }
+    echo "   alphadual: $(printf '%s' "$out" | grep -o 'compiler.*' | head -1)"
+    ALPHADUAL_CHECKED=1
 }
 cmd_alphadual() {
     CMD=("$ALPHADUAL_EXE" "$BIN_DIR/$(basename "$1").bin" "$2.alpha" --r "$R"
@@ -194,11 +276,22 @@ import alpha_at_half_diameter as h
 X = h.read_points(inp)                                  # not timed
 rng = np.random.default_rng(0)                          # warm-up, not timed
 h.diameter(rng.random((200, 3))); h.diameter(rng.random((200, 5)))
-with tempfile.TemporaryDirectory() as tmp:
-    D, t_diam, t_alpha, counts, deg, failed = h.run_cpp(X, solver, int(maxdim), tmp)
-json.dump(dict(time_s=t_diam + t_alpha, diameter_time_s=t_diam, alpha_time_s=t_alpha,
-               diameter=D, r=D / 2, n_simplices=counts, failed_QPs=failed),
-          open(prefix + ".json", "w"))
+import os, time, alphadual_io as io
+with tempfile.TemporaryDirectory() as tmp:             # the same steps as h.run_cpp:
+    t0 = time.perf_counter()
+    D = h.diameter(X)                                   # timed (this process)
+    t_diam = time.perf_counter() - t0
+    io.write_input(os.path.join(tmp, "in.bin"), X)      # not timed
+    st = io.run_alphadual(os.path.join(tmp, "in.bin"), os.path.join(tmp, "out.alpha"),
+                          r=D / 2, solver=solver, max_dim=int(maxdim))
+counts = st["n_simplices"]
+failed = sum(st[f"dim{k}"]["failed"] for k in range(len(counts)))
+res = dict(time_s=t_diam + st["compute_time_s"], diameter_time_s=t_diam,
+           alpha_time_s=st["compute_time_s"], diameter=D, r=D / 2, n_simplices=counts,
+           failed_QPs=failed)
+if st.get("peak_memory_mb") is not None:                # alphadual >= 1.2
+    res["peak_memory_mb"] = st["peak_memory_mb"]
+json.dump(res, open(prefix + ".json", "w"))
 '
 check_half_diameter() { check_alphadual; [[ -f "$HERE/alpha_at_half_diameter.py" ]] || die "alpha_at_half_diameter.py missing"; }
 cmd_half_diameter() {
@@ -207,32 +300,47 @@ cmd_half_diameter() {
 report_half_diameter() {
     json_report "$1.json" time_s
     local v k
-    for k in diameter r failed_QPs; do v="$(json_get "$1.json" "$k")"; [[ -n "$v" ]] && echo "$k=$v"; done
+    # peak_memory_mb: alphadual's OWN peak memory -- it replaces the memory measured
+    # for the whole run, which is that of the Python process computing the diameter
+    # (on Windows, NumPy/SciPy alone commit about 1.5 GB on a many-core machine)
+    for k in diameter r failed_QPs peak_memory_mb; do v="$(json_get "$1.json" "$k")"; [[ -n "$v" ]] && echo "$k=$v"; done
 }
 
 # --- gudhi: gudhi_alpha (GUDHI's alpha complex), at r_max = $R -------------
-# Built automatically (like velocech) with g++ -- found on the PATH or in the
-# usual MinGW folders, or MINGW_BIN -- from gudhi_alpha/gudhi_alpha.cpp, the
-# GUDHI headers shipped in gudhi_alpha/third_party, and CGAL, Eigen, Boost,
+# GUDHI-based programs gudhi_alpha (alpha complex) and gudhi_cech (Cech complex):
+# built automatically (like velocech) with g++ -- found on the PATH or in the
+# usual MinGW folders, or MINGW_BIN -- from <tool>/<tool>.cpp, the GUDHI headers
+# shipped in <tool>/third_party, and CGAL, Eigen, Boost,
 # GMP and MPFR from the compiler's installation (e.g. MSYS2: pacman, see below).
 # Statically linked on Windows. Rebuilt when the source changes.
-check_gudhi() {
-    local src="$GUDHI_DIR/gudhi_alpha.cpp" info="$GUDHI_DIR/build_info.txt" log="$GUDHI_DIR/build.log"
-    if [[ -n "$GUDHI_EXE_GIVEN" ]]; then
-        [[ -f "$GUDHI_EXE" ]] || die "GUDHI_EXE=$GUDHI_EXE does not exist"
-        echo "   gudhi: $GUDHI_EXE (given, not rebuilt)"; gudhi_startup_test; return
+build_gudhi_tool() {   # $1 = gudhi_alpha | gudhi_cech, $2 = radius for the start-up test
+    local T="$1" TR="$2"
+    if [[ -n "${TOOL_GIVEN[$T]}" ]]; then
+        [[ -f "${TOOL_EXE[$T]}" ]] || die "${TOOL_ENV[$T]}=${TOOL_EXE[$T]} does not exist"
+        echo "   $T: ${TOOL_EXE[$T]} (given, not rebuilt)"; gudhi_tool_startup_test "$T" "$TR"; return
     fi
-    [[ -f "$src" ]] || die "$src not found (the gudhi_alpha folder belongs in $HERE)"
+    if [[ ! -f "${TOOL_DIR[$T]}/$T.cpp" ]]; then
+        local found
+        found="$(locate_dir "$T.cpp" "$T")" || die "$T.cpp not found. It must be in
+    $HERE/$T/$T.cpp
+Unzip $T.zip directly INTO the alphadual_benchmark folder (the zip contains
+the folder $T), so that $T.cpp ends up at the path above."
+        TOOL_DIR[$T]="$found"
+        TOOL_EXE[$T]="$(exe "${TOOL_DIR[$T]}/$T")"
+        echo "   ($T found in ${TOOL_DIR[$T]})"
+    fi
+    local dir="${TOOL_DIR[$T]}" tool_exe="${TOOL_EXE[$T]}"
+    local src="$dir/$T.cpp" info="$dir/build_info.txt" log="$dir/build.log"
     [[ -n "$GXX" ]] || GXX="$(find_gxx)"
     if [[ -n "$GXX" ]]; then
         local need="" static=""
         is_windows && static="-static"
-        [[ -f "$GUDHI_EXE" ]] || need=1
+        [[ -f "$tool_exe" ]] || need=1
         grep -q "GNU" "$info" 2>/dev/null || need=1
         [[ -n "$static" ]] && ! grep -q "static" "$info" 2>/dev/null && need=1
-        [[ "$src" -nt "$GUDHI_EXE" ]] && need=1
+        [[ "$src" -nt "$tool_exe" ]] && need=1
         if [[ -n "$need" ]]; then
-            local gpath gprefix env_name pkg d h missing=() incs=(-I"$GUDHI_DIR/third_party/gudhi/include")
+            local gpath gprefix env_name pkg d h missing=() incs=(-I"$dir/third_party/gudhi/include")
             gpath="$(dirname "$GXX"):$PATH"
             gprefix="$(dirname "$(dirname "$GXX")")"           # e.g. /c/msys64/ucrt64
             for d in "${EIGEN_DIR:-}" "$gprefix/include/eigen3" /usr/include/eigen3 \
@@ -251,12 +359,12 @@ check_gudhi() {
                     clang64) pkg="mingw-w64-clang-x86_64" ;; *) pkg="" ;;
                 esac
                 if [[ -n "$pkg" ]]; then
-                    die "cannot build gudhi_alpha: these libraries are missing for $GXX: ${missing[*]}.
+                    die "cannot build $T: these libraries are missing for $GXX: ${missing[*]}.
 Install them in the MSYS2 ${env_name^^} terminal with:
     pacman -S $pkg-cgal $pkg-eigen3 $pkg-boost $pkg-gmp $pkg-mpfr
 then run this script again."
                 else
-                    die "cannot build gudhi_alpha: these libraries are missing for $GXX: ${missing[*]}.
+                    die "cannot build $T: these libraries are missing for $GXX: ${missing[*]}.
 Install CGAL, Eigen 3, Boost, GMP and MPFR for this compiler (Linux: sudo apt install
 libcgal-dev libeigen3-dev libboost-dev libgmp-dev libmpfr-dev), or set EIGEN_DIR if
 Eigen is installed in an unusual place."
@@ -266,16 +374,16 @@ Eigen is installed in an unusual place."
             local libs=(-lmpfr -lgmp)
             is_windows && libs+=(-lpsapi)
             ver="$(PATH="$gpath" "$GXX" -dumpversion 2>/dev/null)"
-            echo "== Compiling gudhi_alpha with $GXX (log: $log; this takes a minute)"
+            echo "== Compiling $T with $GXX (log: $log; this takes a minute)"
             : > "$log"
             if [[ -n "$static" ]] && PATH="$gpath" "$GXX" "${flags[@]}" "-DGA_BUILD_FLAGS=\"g++_-O3_static\"" \
-                   "$src" -o "$GUDHI_EXE" -static "${libs[@]}" >> "$log" 2>&1; then
-                echo "gudhi_alpha.cpp | GNU $ver | -O3_static" > "$info"
+                   "$src" -o "$tool_exe" -static "${libs[@]}" >> "$log" 2>&1; then
+                echo "$T.cpp | GNU $ver | -O3_static" > "$info"
             elif PATH="$gpath" "$GXX" "${flags[@]}" "-DGA_BUILD_FLAGS=\"g++_-O3\"" \
-                   "$src" -o "$GUDHI_EXE" "${libs[@]}" >> "$log" 2>&1; then
-                echo "gudhi_alpha.cpp | GNU $ver | -O3" > "$info"
+                   "$src" -o "$tool_exe" "${libs[@]}" >> "$log" 2>&1; then
+                echo "$T.cpp | GNU $ver | -O3" > "$info"
             else
-                die "compiling gudhi_alpha with $GXX failed. First compiler messages:
+                die "compiling $T with $GXX failed. First compiler messages:
 $(tr -d '\r' < "$log" | grep -iE "error|cannot|not found|undefined|no such" | awk '!seen[$0]++' | head -8 | cut -c1-220)
 (all compiler messages: $log)"
             fi
@@ -284,40 +392,60 @@ $(tr -d '\r' < "$log" | grep -iE "error|cannot|not found|undefined|no such" | aw
             local gdir dll
             gdir="$(dirname "$GXX")"
             for dll in libgmp-10.dll libmpfr-6.dll libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll; do
-                [[ -f "$gdir/$dll" ]] && cp -f "$gdir/$dll" "$GUDHI_DIR/" 2>/dev/null
+                [[ -f "$gdir/$dll" ]] && cp -f "$gdir/$dll" "$dir/" 2>/dev/null
             done
         fi
-    elif [[ ! -f "$GUDHI_EXE" ]]; then
-        die "gudhi_alpha is not built and no g++ was found to build it (searched the PATH and the
+    elif [[ ! -f "$tool_exe" ]]; then
+        die "$T is not built and no g++ was found to build it (searched the PATH and the
 usual MinGW folders). Install g++ (e.g. MSYS2), or set MINGW_BIN=/c/path/to/mingw/bin, or build
-it as in gudhi_alpha/README.md, or set GUDHI_EXE=/path/to/gudhi_alpha"
+it as in $T/README.md, or set ${TOOL_ENV[$T]}=/path/to/$T"
     fi
-    echo "   gudhi: $(cat "$info" 2>/dev/null) | $("$GUDHI_EXE" --version 2>/dev/null | cut -d'|' -f2-3)"
-    gudhi_startup_test
+    echo "   $T: $(cat "$info" 2>/dev/null) | $("$tool_exe" --version 2>/dev/null | cut -d'|' -f2-3)"
+    gudhi_tool_startup_test "$T" "$TR"
 }
-gudhi_startup_test() {           # 3 points: stop here, with the reason, if it cannot run
-    local t="$GUDHI_DIR/startup_test" rc missing=""
+gudhi_tool_startup_test() {      # 3 points: stop here, with the reason, if it cannot run
+    local T="$1" TR="$2" t="${TOOL_DIR[$1]}/startup_test" rc missing="" tool_exe="${TOOL_EXE[$1]}"
     printf '0,0\n1,0\n0,1\n' > "$t.csv"
-    "$GUDHI_EXE" "$t.csv" "$t.alpha" --r inf --max-dim 2 > /dev/null 2> "$t.err"
+    "$tool_exe" "$t.csv" "$t.alpha" --r "$TR" --max-dim 2 > /dev/null 2> "$t.err"
     rc=$?
     if [[ $rc -ne 0 ]]; then
         command -v ldd >/dev/null 2>&1 &&
-            missing="$(ldd "$GUDHI_EXE" 2>/dev/null | grep -i 'not found' | sed 's/^[[:space:]]*/      /')"
-        die "the gudhi_alpha program does not start (start-up test, exit code $rc).
+            missing="$(ldd "$tool_exe" 2>/dev/null | grep -i 'not found' | sed 's/^[[:space:]]*/      /')"
+        die "the $T program does not start (start-up test, exit code $rc).
 Its error output: $(tr '\n' ' ' < "$t.err" | cut -c1-300)
 ${missing:+DLLs that Windows cannot find:
 $missing
-}Program: $GUDHI_EXE
-Built with: $(cat "$GUDHI_DIR/build_info.txt" 2>/dev/null)
+}Program: $tool_exe
+Built with: $(cat "${TOOL_DIR[$T]}/build_info.txt" 2>/dev/null)
 Please send this message."
     fi
-    echo "   gudhi start-up test: ok"
+    echo "   $T start-up test: ok"
 }
+declare -A TOOL_DIR=([gudhi_alpha]="$HERE/gudhi_alpha" [gudhi_cech]="$HERE/gudhi_cech")
+declare -A TOOL_ENV=([gudhi_alpha]=GUDHI_EXE [gudhi_cech]=GUDHI_CECH_EXE)
+# (GUDHI_EXE already holds its default here: what the user set is GUDHI_EXE_GIVEN)
+declare -A TOOL_GIVEN=([gudhi_alpha]="$GUDHI_EXE_GIVEN" [gudhi_cech]="${GUDHI_CECH_EXE:-}")
+declare -A TOOL_EXE=([gudhi_alpha]="$GUDHI_EXE"
+                     [gudhi_cech]="${GUDHI_CECH_EXE:-$(exe "$HERE/gudhi_cech/gudhi_cech")}")
+GUDHI_CECH_EXE="${TOOL_EXE[gudhi_cech]}"
+check_gudhi()      { build_gudhi_tool gudhi_alpha inf; GUDHI_EXE="${TOOL_EXE[gudhi_alpha]}"; }
 cmd_gudhi() {
     CMD=("$GUDHI_EXE" "$1" "$2.alpha" --r "$R" --max-dim "$MAXDIM"
          --precision "$PRECISION" --stats "$2.alpha.json")
 }
 report_gudhi() { json_report "$1.alpha.json" compute_time_s; }
+
+# --- gudhi_cech: GUDHI's Cech complex (gudhi_cech/), at r_max = $CECH_R --------
+# The Cech complex needs a finite radius: $CECH_R is r_max, or asked separately
+# when r_max is inf. Built only up to the maximum dimension. It contains the
+# alpha complex (many more simplices, same persistence). Filtration values are
+# written as squared radii, as for the other codes.
+check_gudhi_cech() { build_gudhi_tool gudhi_cech 1; GUDHI_CECH_EXE="${TOOL_EXE[gudhi_cech]}"; }
+cmd_gudhi_cech() {
+    CMD=("$GUDHI_CECH_EXE" "$1" "$2.alpha" --r "$CECH_R" --max-dim "$MAXDIM"
+         --precision "$PRECISION" --stats "$2.alpha.json")
+}
+report_gudhi_cech() { json_report "$1.alpha.json" compute_time_s; }
 
 # --- velocech: Cech H1 barcode code (the repository in velocech/) -----------
 # Built from velocech/ by velocech_build/CMakeLists.txt (automatically, and
@@ -332,6 +460,7 @@ report_gudhi() { json_report "$1.alpha.json" compute_time_s; }
 # MINGW_BIN=/c/path/to/mingw64/bin (VELOCECH_CXX=default: CMake's default compiler).
 VELOCECH_SOURCE="${VELOCECH_SOURCE:-H1_skip.cpp}"
 VELOCECH_BUILD_DIR="$HERE/velocech_build"
+VELOCECH_SRC_DIR="$HERE/velocech"             # the velocech repository (located in check_velocech)
 VELOCECH_EXE_GIVEN="${VELOCECH_EXE:-}"        # set by the user: used as is, never rebuilt
 VELOCECH_EXE="${VELOCECH_EXE:-$(exe "$VELOCECH_BUILD_DIR/${VELOCECH_SOURCE%.cpp}")}"
 # Windows (Git Bash, MSYS2, Cygwin)?
@@ -367,7 +496,14 @@ find_gxx() {
 }
 GXX=""
 check_velocech() {
-    local src="$HERE/velocech/$VELOCECH_SOURCE" info="$VELOCECH_BUILD_DIR/build_info.txt"
+    if [[ ! -f "$VELOCECH_SRC_DIR/$VELOCECH_SOURCE" ]]; then
+        local found
+        if found="$(locate_dir "$VELOCECH_SOURCE" velocech EfficientCips)"; then
+            VELOCECH_SRC_DIR="$found"
+            echo "   (velocech found in $VELOCECH_SRC_DIR)"
+        fi
+    fi
+    local src="$VELOCECH_SRC_DIR/$VELOCECH_SOURCE" info="$VELOCECH_BUILD_DIR/build_info.txt"
     local log="$VELOCECH_BUILD_DIR/build.log"
     GXX="$([[ "${VELOCECH_CXX:-}" != default ]] && find_gxx)"
     if [[ -n "$VELOCECH_EXE_GIVEN" ]]; then
@@ -375,7 +511,10 @@ check_velocech() {
         echo "   velocech: $VELOCECH_EXE (given, not rebuilt)"
         velocech_startup_test; return
     fi
-    [[ -f "$src" ]] || die "$src not found: put the velocech repository in $HERE/velocech"
+    [[ -f "$src" ]] || die "$VELOCECH_SOURCE not found. It must be in
+    $HERE/velocech/$VELOCECH_SOURCE
+Put the velocech repository (the folder with $VELOCECH_SOURCE, inputs.h and
+phat_helper_functions.h) directly in the alphadual_benchmark folder, named velocech."
     mkdir -p "$VELOCECH_BUILD_DIR"
     if [[ -n "$GXX" ]]; then
         # GCC: compile the single source file directly (as in velocech's notes:
@@ -390,9 +529,9 @@ check_velocech() {
         [[ -f "$VELOCECH_EXE" ]] || need=1
         grep -q "GNU" "$info" 2>/dev/null || need=1
         [[ -n "$static" ]] && ! grep -q "static" "$info" 2>/dev/null && need=1
-        for f in "$src" "$HERE/velocech/"*.h; do [[ "$f" -nt "$VELOCECH_EXE" ]] && need=1; done
+        for f in "$src" "$VELOCECH_SRC_DIR/"*.h; do [[ "$f" -nt "$VELOCECH_EXE" ]] && need=1; done
         if [[ -n "$need" ]]; then
-            local flags=(-O3 -std=c++17 -I"$HERE/velocech") ver
+            local flags=(-O3 -std=c++17 -I"$VELOCECH_SRC_DIR") ver
             [[ "$(uname -s)" == Linux ]] && flags=(-I"$VELOCECH_BUILD_DIR/linux_shim" "${flags[@]}")
             # The compiler's own folder goes first on the PATH while compiling:
             # g++.exe runs cc1plus, as and ld, which need the DLLs of that folder
@@ -497,6 +636,8 @@ report_velocech() {
 # ===========================================================================
 INPUTS="" TLIMIT="" R="" MAXDIM="" SOLVER="" PRECISION="" ALGOS="" OUT="" RESUME="" SKIP_LARGER=""
 VELOCECH_THREADS="${VELOCECH_THREADS:-}" ASKED_THREADS=""
+CECH_R="${CECH_R:-}"
+CHECK_ONLY=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --inputs) INPUTS="$2"; shift 2 ;;
@@ -510,6 +651,8 @@ while [[ $# -gt 0 ]]; do
         --resume) RESUME=1; shift ;;
         --skip-larger) SKIP_LARGER="$2"; shift 2 ;;
         --velocech-threads) VELOCECH_THREADS="$2"; ASKED_THREADS=1; shift 2 ;;
+        --cech-r) CECH_R="$2"; shift 2 ;;
+        --check-only) CHECK_ONLY=1; shift ;;
         -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
         *) die "unknown option $1 (see --help)" ;;
     esac
@@ -522,8 +665,12 @@ import json, shlex, sys
 s = json.load(open(sys.argv[1]))
 for k, v in (("INPUTS", "inputs"), ("TLIMIT", "time_limit_s"), ("R", "r_max"), ("MAXDIM", "max_dim"),
              ("SOLVER", "solver"), ("PRECISION", "gudhi_precision"), ("ALGOS", "algorithms"),
-             ("SKIP_LARGER", "skip_larger"), ("VELOCECH_THREADS", "velocech_threads")):
-    print(f"{k}={shlex.quote(str(s.get(v, 'failure' if k == 'SKIP_LARGER' else '')))}")
+             ("SKIP_LARGER", "skip_larger"), ("VELOCECH_THREADS", "velocech_threads"),
+             ("CECH_R", "cech_r")):
+    val = str(s.get(v, 'failure' if k == 'SKIP_LARGER' else ''))
+    if k == 'VELOCECH_THREADS' and val == 'all':     # recorded as "all" = not set
+        val = ''
+    print(f"{k}={shlex.quote(val)}")
 PYEOF
 )"
 fi
@@ -551,6 +698,17 @@ if [[ ",$ALGOS," == *",velocech,"* && -z "$ASKED_THREADS" && -z "$RESUME" && -z 
     ask VELOCECH_THREADS "Threads for velocech (Enter = all cores, 1 = single-threaded like the others)" ""
 fi
 [[ -z "$VELOCECH_THREADS" || "$VELOCECH_THREADS" =~ ^[1-9][0-9]*$ ]] || die "velocech threads must be a positive integer: $VELOCECH_THREADS"
+if [[ ",$ALGOS," == *",gudhi_cech,"* ]]; then
+    # the Cech complex needs a finite radius: r_max, or asked when r_max is inf
+    [[ -z "$CECH_R" && "$R" != inf ]] && CECH_R="$R"
+    if [[ -z "$CECH_R" || "$CECH_R" == inf ]]; then
+        echo "The Cech complex needs a finite radius (with r = inf every subset of points is a simplex)."
+        [[ -t 0 ]] || die "r_max for gudhi_cech must be a finite number or half-diameter, not '${CECH_R:-inf}' (give --cech-r R)"
+        ask CECH_R "r_max for gudhi_cech (a number, or half-diameter)" ""
+    fi
+    [[ "$CECH_R" == half-diameter || "$CECH_R" =~ ^[0-9]*[.]?[0-9]+([eE][-+]?[0-9]+)?$ ]] ||
+        die "r_max for gudhi_cech must be a finite number or half-diameter (give --cech-r R): '$CECH_R'"
+fi
 OUT="${OUT:-experiments_$(date +%Y%m%d_%H%M%S)}"
 SKIP_LARGER="${SKIP_LARGER:-failure}"
 
@@ -582,6 +740,17 @@ done
 if [[ "$R" == inf && "$SOLVER" == native ]] && [[ ",$ALGOS," == *",alphadual,"* ]]; then
     die "r_max = inf needs the daqp solver for alphadual"
 fi
+if [[ -n "$CHECK_ONLY" ]]; then
+    # --check-only (used by run_batches.sh): settings valid, programs built and
+    # started, input folder with subfolders -- then stop without running anything.
+    STEP="checking the input folder"
+    shopt -s nullglob
+    chk=("$INPUTS"/*/)
+    shopt -u nullglob
+    [[ ${#chk[@]} -gt 0 ]] || die "no subfolders in $INPUTS (the inputs must be in subfolders of it)"
+    echo "check: settings, programs and input folder OK (${#chk[@]} subfolder(s))"
+    exit 0
+fi
 
 mkdir -p "$OUT" || die "cannot create $OUT"
 OUT="$(cd "$OUT" && pwd)"
@@ -591,13 +760,15 @@ if [[ -z "$RESUME" ]]; then
         "$("$ALPHADUAL_EXE" --version 2>/dev/null)" "$("$GUDHI_EXE" --version 2>/dev/null)" \
         "$SKIP_LARGER" "${VELOCECH_THREADS:-all}" "$VELOCECH_SOURCE" \
         "$(cat "$VELOCECH_BUILD_DIR/build_info.txt" 2>/dev/null)" \
-        "$(git -C "$HERE/velocech" log -1 --format='%h %ad %s' --date=short 2>/dev/null)" <<'PYEOF'
+        "$(git -C "$VELOCECH_SRC_DIR" log -1 --format='%h %ad %s' --date=short 2>/dev/null)" \
+        "${CECH_R:-}" "$("$GUDHI_CECH_EXE" --version 2>/dev/null)" <<'PYEOF'
 import json, sys, platform, datetime
 a = sys.argv[1:]
 json.dump(dict(inputs=a[1], time_limit_s=float(a[2]), r_max=a[3], max_dim=int(a[4]), solver=a[5],
                gudhi_precision=a[6], algorithms=a[7], alphadual_version=a[8], gudhi_version=a[9],
                skip_larger=a[10], velocech_threads=a[11], velocech_source=a[12],
                velocech_build=a[13].strip(), velocech_commit=a[14],
+               cech_r=a[15], gudhi_cech_version=a[16],
                python=sys.version.split()[0], platform=platform.platform(),
                started=datetime.datetime.now().isoformat(timespec="seconds")),
           open(a[0], "w"), indent=2)
@@ -783,6 +954,11 @@ if os.path.exists(sys.argv[2]):
         if len(parts) == 2 and parts[0] == sys.argv[3]:
             if parts[1].startswith("time_s="):
                 t = parts[1][7:]
+            elif parts[1].startswith("peak_memory_mb="):       # reported by the code itself
+                try:
+                    r["peak_memory_mb"] = float(parts[1][15:])
+                except ValueError:
+                    pass
             elif parts[1].startswith("status=") and status == "ok":
                 status = "error (reported by the code)"
 mem = r.get("peak_memory_mb")
@@ -803,15 +979,15 @@ print(f"   [{r['algorithm']}] {r['input']}: {status}"
       + (f"\n      reason: {why}" if why else ""))
 PYEOF
             "$PY" "$HERE/experiments_to_excel.py" "$RES" > /dev/null ||
-                echo "   (warning: summary.xlsx not updated this time; results are kept)"
+                echo "   (warning: the summary Excel file was not updated this time; results are kept)"
         done
     done
-    echo "   summary: $RES/summary.xlsx"
+    echo "   summary: $("$PY" "$HERE/experiments_to_excel.py" "$RES" --name-only)"
 done
 echo
 if [[ $NRUNS -eq 0 ]]; then
     echo "NOTHING WAS RUN: no input files were found (or all runs were already done)."
     echo "The input folder must contain SUBFOLDERS holding the point clouds (*.csv *.txt *.xyz *.bin)."
 else
-    echo "Done: $NRUNS run(s). Results in $OUT (one summary.xlsx per subfolder; log: run_all.log)"
+    echo "Done: $NRUNS run(s). Results in $OUT (one summary_<subfolder>_<date>.xlsx per subfolder; log: run_all.log)"
 fi

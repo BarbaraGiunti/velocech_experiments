@@ -56,6 +56,16 @@
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "psapi.lib")
+#endif
+#else
+#include <sys/resource.h>
+#endif
+
 #include "api.h"          // DAQP (its headers have their own extern "C" guards)
 #include "utils.h"        // DAQP: daqp_update_ldp
 #include "nanoflann.hpp"  // KD-tree for the Cech graph
@@ -755,6 +765,40 @@ static double now_s() {
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
 
+// Peak memory of this process in MB, read once AFTER the timed region (so it
+// does not affect the timing): Windows = peak committed (private) memory,
+// as measure_run.py measures the other programs; Linux = peak resident memory
+// of this program (VmHWM); macOS = peak resident.
+static double peak_memory_mb() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+        return double(pmc.PeakPagefileUsage) / 1048576.0;
+    return -1;
+#else
+#if defined(__linux__)
+    // VmHWM: peak resident memory of THIS program (it starts from zero when the
+    // program starts; ru_maxrss would include the memory of the process that
+    // started it, e.g. a Python script).
+    if (FILE* st = std::fopen("/proc/self/status", "r")) {
+        char line[256];
+        long kb = -1;
+        while (std::fgets(line, sizeof line, st))
+            if (std::sscanf(line, "VmHWM: %ld kB", &kb) == 1) break;
+        std::fclose(st);
+        if (kb >= 0) return double(kb) / 1024.0;
+    }
+#endif
+    struct rusage ru;
+    getrusage(RUSAGE_SELF, &ru);
+#if defined(__APPLE__)
+    return double(ru.ru_maxrss) / 1048576.0;    // bytes on macOS
+#else
+    return double(ru.ru_maxrss) / 1024.0;       // kilobytes on Linux
+#endif
+#endif
+}
+
 // Output format 2: "ALPHOUT2" | int64 M | int64 width | int64 counts[width] |
 // int32 simplices[M*width] | int8 dims[M] | double values[M]
 static void write_output(const char* path, const Output& o) {
@@ -804,7 +848,7 @@ static void dim_stats_json(FILE* f, int k, const DimResult& r, bool daqp, bool l
 #define ALPHADUAL_COMPILER "unknown"
 #endif
 static const char* VERSION_STRING =
-    "alphadual 1.1 (Carlsson & Carlsson Algorithm 1, any max dimension) | DAQP v0.10.3"
+    "alphadual 1.2 (Carlsson & Carlsson Algorithm 1, any max dimension) | DAQP v0.10.3"
     " | nanoflann 1.14.0 | compiler " ALPHADUAL_COMPILER " | flags " ALPHADUAL_BUILD_FLAGS;
 
 int main(int argc, char** argv) {
@@ -993,6 +1037,7 @@ int main(int argc, char** argv) {
     else std::fprintf(f, "  \"a1\": \"inf\",\n");
     std::fprintf(f, "  \"alpha_time_s\": %.9f,\n  \"read_time_s\": %.9f,\n", t1 - t0, t_read - t0);
     std::fprintf(f, "  \"compute_time_s\": %.9f,\n  \"write_time_s\": %.9f,\n", t1 - t_read, t2 - t1);
+    std::fprintf(f, "  \"peak_memory_mb\": %.1f,\n", peak_memory_mb());   // after the timed region
     std::fprintf(f, "  \"n_simplices\": [");
     for (int k = 0; k <= max_dim; ++k) std::fprintf(f, "%s%lld", k ? ", " : "", (long long)lev[k].n());
     std::fprintf(f, "],\n");
